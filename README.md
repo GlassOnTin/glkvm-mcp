@@ -53,8 +53,9 @@ Input (coordinates are target-screen pixels; `click_at`, `click_text`, `scroll`,
 
 State and safety:
 
-- `human_activity` - warns when input the tool did not produce is happening (keyboard/mouse inactivity counter, or screen motion as fallback)
-- `kvmd_api` - raw GET/POST passthrough for anything the driver does not wrap
+- `human_activity` - warns when input the tool did not produce is happening (keyboard/mouse inactivity counter, or screen motion as fallback); reports the KVM's mouse-jiggler state and won't blame its cursor wobble or its HID events for a human
+- `kvmd_api` - raw GET/POST passthrough for anything the driver does not wrap (`as_json=True` for JSON-body endpoints such as `/api/hid/set_jiggler_schedule`, which 500 on a form body; the GL fork 404s `/api/hid/inactivity`)
+- `jiggler` - read or set the mouse jiggler (the cursor "wobble" that keeps the target awake); pass `periods=[{"start":"00:00","end":"23:59"}]` (HH:MM day-windows) to persist a schedule. A schedule survives reboots; the web-UI toggle's run-state is runtime-only and a reboot clears it, so headless MCP-only use needs a schedule to keep the wobble running
 
 File transfer (opt-in via `GLKVM_ALLOW_MSD=1`, see below):
 

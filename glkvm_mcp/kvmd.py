@@ -267,6 +267,7 @@ class GlkvmClient:
         *,
         query: dict[str, Any] | None = None,
         data: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
         raw_content: bytes | None = None,
         files: dict[str, Any] | None = None,
         _retry: bool = True,
@@ -278,6 +279,10 @@ class GlkvmClient:
         kw: dict[str, Any] = {}
         if data is not None:
             kw["data"] = data
+        if json_body is not None:
+            # Some GL-fork endpoints (e.g. /api/hid/set_jiggler_schedule) read
+            # request.json and 500 on a form body; send a real JSON body for those.
+            kw["json"] = json_body
         if raw_content is not None:
             kw["content"] = raw_content
         if files is not None:
@@ -286,14 +291,16 @@ class GlkvmClient:
         if r.status_code == 401 and _retry:
             await self.login(force=True)
             return await self.request(method, path, query=query, data=data,
-                                      raw_content=raw_content, files=files, _retry=False)
+                                      json_body=json_body, raw_content=raw_content,
+                                      files=files, _retry=False)
         if r.status_code == 403 and _retry and "ForbiddenError" in r.text:
             # GL fork: an unknown but format-valid token returns 403
             # ForbiddenError (kvmd restart invalidates the cached token;
             # genuinely denied permissions come back 401 or 400 instead).
             await self.login(force=True)
             return await self.request(method, path, query=query, data=data,
-                                      raw_content=raw_content, files=files, _retry=False)
+                                      json_body=json_body, raw_content=raw_content,
+                                      files=files, _retry=False)
         if r.status_code >= 400:
             snippet = r.text[:200]
             raise GlkvmError(f"{method} {path} -> {r.status_code}: {snippet}")
@@ -607,6 +614,19 @@ class GlkvmClient:
         j = await self.get_json("/api/hid")
         return j.get("result", j) if isinstance(j, dict) else j
 
+    async def jiggler_state(self) -> dict:
+        """The GL-fork mouse jiggler {enabled, active, interval, schedule} from
+        GET /api/hid. Empty dict on firmware that does not expose it."""
+        return (await self.hid_state()).get("jiggler", {}) or {}
+
+    async def set_jiggler_schedule(self, periods: list[dict]) -> dict:
+        """Persist + activate a jiggler schedule (list of {start,end} HH:MM
+        day-windows). JSON-body endpoint; survives reboots, unlike the web-UI
+        button state which is runtime-only."""
+        r = await self.request("POST", "/api/hid/set_jiggler_schedule",
+                               json_body={"periods": periods})
+        return r.json()
+
     async def motion_probe(self, span_s: float = 1.2, n: int = 3) -> dict:
         """Fraction of changed pixels between consecutive downscaled frames."""
         import numpy as np
@@ -631,7 +651,11 @@ class GlkvmClient:
         human's physical KVM input, or another kvmd client like the browser UI).
         The GL firmware 404s that endpoint, so the fallback is screen motion:
         frames changing while this tool was idle (quiet) imply an active person
-        or another client on the target."""
+        or another client on the target.
+
+        The KVM's own mouse jiggler confounds both signals: it sends HID events
+        (resetting the inactivity counter) and moves the cursor (screen motion).
+        When it is active we report its state and avoid blaming it for a human."""
         inact: float | None = None
         if self._inactivity_supported is not False:
             try:
@@ -640,12 +664,27 @@ class GlkvmClient:
             except Exception as e:
                 if "404" in str(e):
                     self._inactivity_supported = False
+        try:
+            jig = await self.jiggler_state()
+        except Exception:
+            jig = {}
+        jig_active = bool(jig.get("active"))
         quiet = time.time() - self.last_input_ts
         out: dict[str, Any] = {
             "hid_inactivity_s": round(inact, 1) if inact is not None and inact >= 0 else None,
             "mcp_quiet_s": round(quiet, 1),
         }
+        if jig:
+            out["jiggler"] = {"active": jig.get("active"), "enabled": jig.get("enabled"),
+                              "interval": jig.get("interval")}
         if inact is not None:
+            if jig_active:
+                # The jiggler itself sends HID events, so a low counter is expected
+                # and is not evidence of a person; don't raise a false warning.
+                out["verdict"] = ("HID inactivity counter includes the KVM's own jiggler "
+                                  "events; not a reliable human-input signal while active")
+                out["warning"] = False
+                return out
             foreign = quiet > 3.0 and inact < 3.0
             out["verdict"] = ("foreign HID input detected (not from this tool)" if foreign
                               else "quiet (no input outside this tool in the last few seconds)")
@@ -658,8 +697,12 @@ class GlkvmClient:
         # screen visibly moving while this tool has been idle >3s -> someone else
         foreign = quiet > 3.0 and top > 0.004  # >0.4% of a 160x90 thumbnail changed
         if foreign:
-            out["verdict"] = ("target screen is moving while this tool is idle - a human "
-                              "or another KVM client may be working on it")
+            verdict = ("target screen is moving while this tool is idle - a human "
+                       "or another KVM client may be working on it")
+            if jig_active:
+                verdict += ("; the KVM jiggler is active and explains cursor wobble, "
+                            "but not larger screen changes")
+            out["verdict"] = verdict
         elif quiet <= 3.0:
             out["verdict"] = "recent tool input; motion is probably ours"
         else:

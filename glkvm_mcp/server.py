@@ -878,18 +878,38 @@ async def snapshot_info() -> dict:
 @mcp.tool()
 async def kvmd_api(method: Literal["GET", "POST"], path: str,
                    query: dict[str, Any] | None = None,
-                   data: dict[str, Any] | None = None) -> Any:
+                   data: dict[str, Any] | None = None,
+                   as_json: bool = False) -> Any:
     """Raw passthrough to the kvmd HTTP API (auth handled), e.g.
-    GET /api/hid (LEDs), GET /api/hid/inactivity, GET /api/msd, /api/log ...
+    GET /api/hid (LEDs + jiggler state), GET /api/msd, /api/log ...
 
-    path is the kvmd path under /api (e.g. "/api/hid"). Returns parsed JSON."""
+    path is the kvmd path under /api (e.g. "/api/hid"). Returns parsed JSON.
+    `data` is sent form-encoded (what most kvmd endpoints read); set as_json=True
+    for JSON-body endpoints such as /api/hid/set_jiggler_schedule, which 500 on a
+    form body. Note: the GL fork 404s /api/hid/inactivity — use human_activity."""
     if not path.startswith("/api"):
         return {"error": "path must start with /api"}
-    r = await client.request(method, path, query=query, data=data)
+    r = await client.request(method, path, query=query,
+                             json_body=data if as_json else None,
+                             data=None if as_json else data)
     try:
         return r.json()
     except Exception:
         return {"status": r.status_code, "text": r.text[:500]}
+
+
+@mcp.tool()
+async def jiggler(periods: list[dict] | None = None) -> dict:
+    """Read or set the KVM's mouse jiggler (the cursor "wobble" that keeps the
+    target awake). No args: returns {enabled, active, interval, schedule}.
+    Pass periods=[{"start":"00:00","end":"23:59"}] (HH:MM day-windows) to persist
+    a schedule and activate it headlessly. A schedule survives reboots; the web-UI
+    toggle alone does not — its run-state is runtime-only and a reboot clears it,
+    so headless (MCP-only) use needs a schedule to keep the wobble running."""
+    if periods is None:
+        return {"ok": True, **await client.jiggler_state()}
+    res = await client.set_jiggler_schedule(periods)
+    return {"ok": True, "set": res, "now": await client.jiggler_state()}
 
 
 def main() -> None:
