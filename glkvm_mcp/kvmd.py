@@ -35,6 +35,8 @@ import ssl
 import time
 from typing import Any
 
+import anyio
+import anyio.lowlevel
 import httpx
 from PIL import Image as PILImage
 
@@ -43,8 +45,23 @@ USER = os.environ.get("GLKVM_USER", "admin")
 PASSWORD = os.environ.get("GLKVM_PASSWORD", "")
 BASE = os.environ.get("GLKVM_BASE", f"https://{HOST}")
 # Target machine's OS keyboard layout, used to synthesise text correctly:
-# /api/hid/print assumes US and mangles text on UK targets.
+# /api/hid/print assumes US unless a native kvmd keymap is configured.
 LAYOUT = os.environ.get("GLKVM_KEYBOARD_LAYOUT", "uk").lower()
+# Optional native kvmd keymap name (validated against GET /api/hid/keymaps and
+# passed to POST /api/hid/print?keymap=...). Unset/empty preserves the
+# client-side LAYOUT table path above.
+KEYMAP = os.environ.get("GLKVM_KEYMAP", "").strip()
+
+_MAX_TYPE_TEXT_CHARS = 9_000
+_MAX_TYPE_TEXT_DELAY_S = 0.1
+_MAX_TYPE_TEXT_OPERATION_TIMEOUT_S = 300.0
+_KEY_RELEASE_TIMEOUT_S = 5.0
+# GLKVM firmware 4.82 ignores `delay` on /api/hid/print unless `slow=1` is set
+# (~30 ms per HID event); fast mode can drop characters on Windows targets.
+_PRINT_EVENT_DELAY_FLOOR_S = 0.03
+_PRINT_EVENTS_PER_CHAR_BUDGET = 10
+_MAX_PRINT_CHUNK_CHARS = 900
+_PRINT_CHUNK_TIMEOUT_S = 60.0
 
 _TOKEN_FILE = os.path.expanduser(f"~/.cache/glkvm-mcp/{HOST}.token.json")
 
@@ -189,7 +206,15 @@ def px_from_v(
 
 
 class GlkvmError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _validate_key_name(key: str) -> str:
+    if not isinstance(key, str) or not key or any(ch.isspace() for ch in key):
+        raise GlkvmError(f"invalid key name: {key!r}")
+    return key
 
 
 class GlkvmClient:
@@ -229,6 +254,8 @@ class GlkvmClient:
                 if tok:
                     self._token = tok
                     return tok
+            if force:
+                self._inactivity_supported = None
             http = await self.client()
             r = await http.post("/api/auth/login", data={"user": USER, "passwd": PASSWORD})
             r.raise_for_status()
@@ -270,6 +297,7 @@ class GlkvmClient:
         json_body: dict[str, Any] | None = None,
         raw_content: bytes | None = None,
         files: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
         _retry: bool = True,
     ) -> httpx.Response:
         tok = await self.login()
@@ -287,12 +315,14 @@ class GlkvmClient:
             kw["content"] = raw_content
         if files is not None:
             kw["files"] = files
+        if timeout_s is not None:
+            kw["timeout"] = httpx.Timeout(timeout_s)
         r = await http.request(method, path, params=q, headers={"token": tok}, **kw)
         if r.status_code == 401 and _retry:
             await self.login(force=True)
             return await self.request(method, path, query=query, data=data,
                                       json_body=json_body, raw_content=raw_content,
-                                      files=files, _retry=False)
+                                      files=files, timeout_s=timeout_s, _retry=False)
         if r.status_code == 403 and _retry and "ForbiddenError" in r.text:
             # GL fork: an unknown but format-valid token returns 403
             # ForbiddenError (kvmd restart invalidates the cached token;
@@ -300,19 +330,34 @@ class GlkvmClient:
             await self.login(force=True)
             return await self.request(method, path, query=query, data=data,
                                       json_body=json_body, raw_content=raw_content,
-                                      files=files, _retry=False)
+                                      files=files, timeout_s=timeout_s, _retry=False)
         if r.status_code >= 400:
             snippet = r.text[:200]
-            raise GlkvmError(f"{method} {path} -> {r.status_code}: {snippet}")
+            raise GlkvmError(
+                f"{method} {path} -> {r.status_code}: {snippet}",
+                status_code=r.status_code,
+            )
         return r
 
     async def get_json(self, path: str, *, query: dict[str, Any] | None = None) -> Any:
         r = await self.request("GET", path, query=query)
         return r.json()
 
-    async def post_ok(self, path: str, *, query: dict[str, Any] | None = None,
-                      raw_content: bytes | None = None) -> dict:
-        r = await self.request("POST", path, query=query, raw_content=raw_content)
+    async def post_ok(
+        self,
+        path: str,
+        *,
+        query: dict[str, Any] | None = None,
+        raw_content: bytes | None = None,
+        timeout_s: float | None = None,
+    ) -> dict:
+        r = await self.request(
+            "POST",
+            path,
+            query=query,
+            raw_content=raw_content,
+            timeout_s=timeout_s,
+        )
         try:
             j = r.json()
         except Exception:
@@ -324,38 +369,238 @@ class GlkvmClient:
     # -- keyboard ----------------------------------------------------------
 
     async def key_down(self, key: str) -> None:
+        key = _validate_key_name(key)
         await self.post_ok("/api/hid/events/send_key", query={"key": key, "state": 1})
         self.last_input_ts = time.time()
 
     async def key_up(self, key: str) -> None:
+        key = _validate_key_name(key)
         await self.post_ok("/api/hid/events/send_key", query={"key": key, "state": 0})
         self.last_input_ts = time.time()
 
     async def key_tap(self, key: str, hold_s: float = 0.03) -> None:
-        await self.key_down(key)
-        if hold_s > 0:
-            await asyncio.sleep(hold_s)
-        await self.key_up(key)
+        key = _validate_key_name(key)
+        primary_error: BaseException | None = None
+        try:
+            await self.key_down(key)
+            if hold_s > 0:
+                await asyncio.sleep(hold_s)
+        except BaseException as exc:
+            primary_error = exc
+
+        cleanup_error: BaseException | None = None
+        cleanup_signal: BaseException | None = None
+        cleanup_timed_out = False
+        with anyio.move_on_after(_KEY_RELEASE_TIMEOUT_S, shield=True) as cleanup:
+            try:
+                await self.key_up(key)
+            except BaseException as exc:
+                if cleanup.cancel_called:
+                    cleanup_timed_out = True
+                elif isinstance(exc, Exception):
+                    cleanup_error = exc
+                else:
+                    cleanup_signal = exc
+
+        if primary_error is not None:
+            raise primary_error
+        if cleanup_signal is not None:
+            raise cleanup_signal
+        await anyio.lowlevel.checkpoint_if_cancelled()
+        if cleanup_timed_out:
+            raise GlkvmError(
+                f"key release timed out after pressing {key}; inspect target keyboard state"
+            )
+        if cleanup_error is not None:
+            raise GlkvmError(
+                f"key release failed after pressing {key}: {cleanup_error}"
+            ) from cleanup_error
 
     async def key_combo(self, keys: list[str], hold_s: float = 0.06) -> None:
-        """Press all keys (e.g. MetaLeft+KeyE), release in reverse."""
-        for k in keys:
-            await self.key_down(k)
-            await asyncio.sleep(0.02)
-        if hold_s > 0:
-            await asyncio.sleep(hold_s)
-        for k in reversed(keys):
-            await self.key_up(k)
-            await asyncio.sleep(0.02)
+        """Press all keys (e.g. MetaLeft+KeyE), release in reverse.
 
-    async def type_text(self, text: str, delay: float = 0.004) -> None:
-        """Type text as real keystrokes using a target-layout table.
+        Uses a bounded, cancellation-shielded cleanup so interrupted presses
+        still attempt a reverse-order release of every attempted key."""
+        if not isinstance(keys, list):
+            raise GlkvmError("keys must be a list of key names")
+        validated = [_validate_key_name(k) for k in keys]
+        if not validated:
+            return
 
-        send_key carries position codes, so the target OS applies ITS keyboard
-        layout. Characters covered by the table are typed this way with ShiftLeft
-        coalesced across runs; anything else (accents, symbols) goes through the
-        kvmd keysym-printer, which assumes a US layout and may mangle those on
-        other targets. Layout selection: env GLKVM_KEYBOARD_LAYOUT (default "uk")."""
+        attempted: list[str] = []
+        primary_error: BaseException | None = None
+        try:
+            for k in validated:
+                # Record before awaiting so a timed-out/cancelled press is still released.
+                attempted.append(k)
+                await self.key_down(k)
+                await asyncio.sleep(0.02)
+            if hold_s > 0:
+                await asyncio.sleep(hold_s)
+        except BaseException as exc:
+            primary_error = exc
+
+        cleanup_error: BaseException | None = None
+        cleanup_signal: BaseException | None = None
+        cleanup_timed_out = False
+        pending = attempted.copy()
+        with anyio.move_on_after(_KEY_RELEASE_TIMEOUT_S, shield=True) as cleanup:
+            while pending:
+                k = pending.pop()
+                try:
+                    await self.key_up(k)
+                except BaseException as exc:
+                    if cleanup.cancel_called:
+                        cleanup_timed_out = True
+                        break
+                    if isinstance(exc, Exception):
+                        if cleanup_error is None:
+                            cleanup_error = exc
+                    elif cleanup_signal is None:
+                        cleanup_signal = exc
+                if pending:
+                    try:
+                        await asyncio.sleep(0.02)
+                    except BaseException as exc:
+                        if cleanup.cancel_called:
+                            cleanup_timed_out = True
+                            break
+                        if isinstance(exc, Exception):
+                            if cleanup_error is None:
+                                cleanup_error = exc
+                        elif cleanup_signal is None:
+                            cleanup_signal = exc
+
+        if primary_error is not None:
+            raise primary_error
+        if cleanup_signal is not None:
+            raise cleanup_signal
+        await anyio.lowlevel.checkpoint_if_cancelled()
+        if cleanup_timed_out:
+            raise GlkvmError(
+                "key combo release timed out; inspect target keyboard state before retrying"
+            )
+        if cleanup_error is not None:
+            raise GlkvmError(
+                f"key combo release failed: {cleanup_error}"
+            ) from cleanup_error
+
+    def _validate_type_text(self, text: str, delay: float) -> None:
+        if not 0.0 <= delay <= _MAX_TYPE_TEXT_DELAY_S:
+            raise GlkvmError(f"typing delay must be in 0..{_MAX_TYPE_TEXT_DELAY_S}s")
+        if len(text) > _MAX_TYPE_TEXT_CHARS:
+            raise GlkvmError(
+                f"typing request exceeds {_MAX_TYPE_TEXT_CHARS} character limit"
+            )
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise GlkvmError("typing request contains invalid Unicode") from exc
+
+    async def keymaps(self) -> list[str]:
+        """Return advertised native kvmd keymap names from GET /api/hid/keymaps."""
+        j = await self.get_json("/api/hid/keymaps")
+        if not isinstance(j, dict) or j.get("ok") is not True:
+            raise GlkvmError("keyboard keymap list unavailable")
+        result = j.get("result")
+        km = result.get("keymaps") if isinstance(result, dict) else None
+        available = km.get("available") if isinstance(km, dict) else None
+        if not isinstance(available, list) or not all(isinstance(n, str) for n in available):
+            raise GlkvmError("keyboard keymap list malformed")
+        return available
+
+    async def _validate_native_keymap(self, keymap: str) -> None:
+        available = await self.keymaps()
+        if keymap not in available:
+            raise GlkvmError(
+                f"configured keyboard keymap {keymap!r} is not advertised by kvmd "
+                f"(available: {', '.join(available[:12])})"
+            )
+
+    async def _require_keyboard_ready(self) -> None:
+        """Require keyboard online with CapsLock off before native keymap printing."""
+        j = await self.get_json("/api/hid")
+        result = j.get("result") if isinstance(j, dict) else None
+        keyboard = result.get("keyboard") if isinstance(result, dict) else None
+        leds = keyboard.get("leds") if isinstance(keyboard, dict) else None
+        caps = leds.get("caps") if isinstance(leds, dict) else None
+        if (
+            not isinstance(j, dict)
+            or j.get("ok") is not True
+            or not isinstance(keyboard, dict)
+            or keyboard.get("online") is not True
+            or type(caps) is not bool
+            or caps
+        ):
+            raise GlkvmError(
+                "keyboard must be online with CapsLock off for native keymap typing"
+            )
+
+    async def _print_chunks(
+        self,
+        text: str,
+        *,
+        delay: float,
+        keymap: str | None = None,
+    ) -> None:
+        """Send UTF-8 text to /api/hid/print with slow pacing and bounded chunks."""
+        effective_delay = max(delay, _PRINT_EVENT_DELAY_FLOOR_S)
+        char_budget = effective_delay * _PRINT_EVENTS_PER_CHAR_BUDGET
+        chunk_size = min(
+            _MAX_PRINT_CHUNK_CHARS,
+            max(1, int((_PRINT_CHUNK_TIMEOUT_S - 5.0) / char_budget)),
+        )
+        chunks = [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)]
+        estimated_total = 15.0 + len(text) * char_budget + len(chunks) * 5.0
+        if estimated_total > _MAX_TYPE_TEXT_OPERATION_TIMEOUT_S:
+            raise GlkvmError("typing request exceeds the operation time limit")
+
+        for chunk in chunks:
+            timeout_s = min(
+                _PRINT_CHUNK_TIMEOUT_S,
+                max(20.0, 5.0 + len(chunk) * char_budget),
+            )
+            query: dict[str, Any] = {
+                "delay": effective_delay,
+                "slow": 1,
+            }
+            if keymap:
+                query["keymap"] = keymap
+            await self.post_ok(
+                "/api/hid/print",
+                query=query,
+                raw_content=chunk.encode("utf-8"),
+                timeout_s=timeout_s,
+            )
+
+    async def type_text(
+        self,
+        text: str,
+        delay: float = 0.004,
+        *,
+        keymap: str | None = None,
+    ) -> None:
+        """Type text on the target.
+
+        When `keymap` (or env `GLKVM_KEYMAP`) is configured, validates the name
+        against GET /api/hid/keymaps, requires the keyboard to be online with
+        CapsLock off, and forwards UTF-8 to kvmd's /api/hid/print with slow
+        pacing (slow=1, delay>=0.03s).
+
+        Otherwise, types mapped characters via send_key position codes using
+        GLKVM_KEYBOARD_LAYOUT (default 'uk') with ShiftLeft coalesced across
+        runs, falling back to paced /api/hid/print for unmapped characters."""
+        self._validate_type_text(text, delay)
+        effective_keymap = (keymap if keymap is not None else KEYMAP).strip() or None
+        if effective_keymap is not None:
+            await self._validate_native_keymap(effective_keymap)
+            await self._require_keyboard_ready()
+            if not text:
+                return
+            await self._print_chunks(text, delay=delay, keymap=effective_keymap)
+            self.last_input_ts = time.time()
+            return
+
         if not text:
             return
         tbl = _LAYOUTS[LAYOUT]
@@ -378,8 +623,7 @@ class GlkvmClient:
                     if shift_held:
                         await self.key_up(shift)
                         shift_held = False
-                    await self.post_ok("/api/hid/print", query={"delay": delay},
-                                       raw_content=chunk.encode("utf-8"))
+                    await self._print_chunks(chunk, delay=delay, keymap=None)
                     continue
                 for ch in chunk:
                     code, sh = tbl[ch]
@@ -394,10 +638,11 @@ class GlkvmClient:
                         await asyncio.sleep(delay)
         finally:
             if shift_held:
-                try:
-                    await self.key_up(shift)
-                except Exception:
-                    pass
+                with anyio.move_on_after(_KEY_RELEASE_TIMEOUT_S, shield=True):
+                    try:
+                        await self.key_up(shift)
+                    except Exception:
+                        pass
         self.last_input_ts = time.time()
 
     # -- mouse ---------------------------------------------------------------
@@ -662,7 +907,7 @@ class GlkvmClient:
                 inact = await self.inactivity()
                 self._inactivity_supported = True
             except Exception as e:
-                if "404" in str(e):
+                if isinstance(e, GlkvmError) and e.status_code == 404:
                     self._inactivity_supported = False
         try:
             jig = await self.jiggler_state()

@@ -54,7 +54,7 @@ class ClientBehaviourTests(unittest.IsolatedAsyncioTestCase):
         c = kvmd.GlkvmClient()
         events: list[tuple[str, int]] = []
 
-        async def fake_post_ok(path: str, *, query=None, raw_content=None):
+        async def fake_post_ok(path: str, *, query=None, raw_content=None, timeout_s=None):
             if path == "/api/hid/events/send_key":
                 events.append((query["key"], query["state"]))
             return {"ok": True}
@@ -75,20 +75,142 @@ class ClientBehaviourTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-    async def test_inactivity_404_is_cached_across_calls(self):
+    async def test_inactivity_404_is_cached_and_non_404_is_not(self):
         c = kvmd.GlkvmClient()
         inact_calls = 0
 
-        async def fake_inactivity():
+        async def fake_inactivity_500():
             nonlocal inact_calls
             inact_calls += 1
-            raise kvmd.GlkvmError("GET /api/hid/inactivity -> 404: Not Found")
+            raise kvmd.GlkvmError("GET /api/hid/inactivity -> 500: error 404 in body", status_code=500)
 
-        c.inactivity = fake_inactivity  # type: ignore[method-assign]
+        c.inactivity = fake_inactivity_500  # type: ignore[method-assign]
         c.motion_probe = AsyncMock(return_value={"span_s": 0.1, "diffs": [0.0]})  # type: ignore[method-assign]
         await c.interference_check()
         await c.interference_check()
-        self.assertEqual(inact_calls, 1)
+        self.assertEqual(inact_calls, 2)
+        self.assertIsNone(c._inactivity_supported)
+
+        async def fake_inactivity_404():
+            nonlocal inact_calls
+            inact_calls += 1
+            raise kvmd.GlkvmError("GET /api/hid/inactivity -> 404: Not Found", status_code=404)
+
+        c.inactivity = fake_inactivity_404  # type: ignore[method-assign]
+        await c.interference_check()
+        await c.interference_check()
+        self.assertEqual(inact_calls, 3)
+        self.assertFalse(c._inactivity_supported)
+
+    async def test_unmapped_print_fallback_uses_slow_mode_and_delay_floor(self):
+        c = kvmd.GlkvmClient()
+        print_calls: list[tuple[dict, bytes]] = []
+
+        async def fake_post_ok(path: str, *, query=None, raw_content=None, timeout_s=None):
+            if path == "/api/hid/print":
+                print_calls.append((dict(query or {}), raw_content or b""))
+            return {"ok": True}
+
+        c.post_ok = fake_post_ok  # type: ignore[method-assign]
+        await c.type_text("£", delay=0.004)
+        self.assertEqual(len(print_calls), 1)
+        query, body = print_calls[0]
+        self.assertEqual(query["slow"], 1)
+        self.assertGreaterEqual(query["delay"], 0.03)
+        self.assertNotIn("keymap", query)
+        self.assertEqual(body, "£".encode("utf-8"))
+
+    async def test_native_keymap_validates_keymaps_and_caps_and_sends_slow_print(self):
+        c = kvmd.GlkvmClient()
+        print_calls: list[tuple[dict, bytes]] = []
+
+        async def fake_get_json(path: str, *, query=None):
+            if path == "/api/hid/keymaps":
+                return {"ok": True, "result": {"keymaps": {"available": ["en-us", "en-gb", "de"]}}}
+            if path == "/api/hid":
+                return {"ok": True, "result": {"keyboard": {"online": True, "leds": {"caps": False}}}}
+            raise AssertionError(f"unexpected GET {path}")
+
+        async def fake_post_ok(path: str, *, query=None, raw_content=None, timeout_s=None):
+            if path == "/api/hid/print":
+                print_calls.append((dict(query or {}), raw_content or b""))
+            return {"ok": True}
+
+        c.get_json = fake_get_json  # type: ignore[method-assign]
+        c.post_ok = fake_post_ok  # type: ignore[method-assign]
+        await c.type_text("Hello £", delay=0.004, keymap="en-gb")
+        self.assertEqual(len(print_calls), 1)
+        query, body = print_calls[0]
+        self.assertEqual(query["keymap"], "en-gb")
+        self.assertEqual(query["slow"], 1)
+        self.assertGreaterEqual(query["delay"], 0.03)
+        self.assertEqual(body, "Hello £".encode("utf-8"))
+
+    async def test_native_keymap_rejects_capslock_on_or_unknown_keymap(self):
+        c = kvmd.GlkvmClient()
+
+        async def fake_get_json_caps(path: str, *, query=None):
+            if path == "/api/hid/keymaps":
+                return {"ok": True, "result": {"keymaps": {"available": ["en-gb"]}}}
+            if path == "/api/hid":
+                return {"ok": True, "result": {"keyboard": {"online": True, "leds": {"caps": True}}}}
+            raise AssertionError(f"unexpected GET {path}")
+
+        c.get_json = fake_get_json_caps  # type: ignore[method-assign]
+        c.post_ok = AsyncMock()  # type: ignore[method-assign]
+        with self.assertRaises(kvmd.GlkvmError):
+            await c.type_text("abc", keymap="en-gb")
+        with self.assertRaises(kvmd.GlkvmError):
+            await c.type_text("abc", keymap="fr")
+        c.post_ok.assert_not_awaited()
+
+    async def test_key_combo_releases_attempted_keys_in_reverse_on_mid_failure(self):
+        c = kvmd.GlkvmClient()
+        events: list[tuple[str, int]] = []
+
+        async def fake_post_ok(path: str, *, query=None, raw_content=None, timeout_s=None):
+            key, state = query["key"], query["state"]
+            events.append((key, state))
+            if key == "KeyT" and state == 1:
+                raise kvmd.GlkvmError("simulated timeout")
+            return {"ok": True}
+
+        c.post_ok = fake_post_ok  # type: ignore[method-assign]
+        with self.assertRaises(kvmd.GlkvmError):
+            await c.key_combo(["ControlLeft", "ShiftLeft", "KeyT"], hold_s=0.0)
+        self.assertEqual(
+            events,
+            [
+                ("ControlLeft", 1),
+                ("ShiftLeft", 1),
+                ("KeyT", 1),
+                ("KeyT", 0),
+                ("ShiftLeft", 0),
+                ("ControlLeft", 0),
+            ],
+        )
+
+    async def test_key_combo_rejects_whitespace_key_name(self):
+        c = kvmd.GlkvmClient()
+        c.post_ok = AsyncMock()  # type: ignore[method-assign]
+        with self.assertRaises(kvmd.GlkvmError):
+            await c.key_combo(["ControlLeft", "Key A"])
+        c.post_ok.assert_not_awaited()
+
+    async def test_key_tap_releases_on_press_failure(self):
+        c = kvmd.GlkvmClient()
+        events: list[tuple[str, int]] = []
+
+        async def fake_post_ok(path: str, *, query=None, raw_content=None, timeout_s=None):
+            events.append((query["key"], query["state"]))
+            if query["state"] == 1:
+                raise kvmd.GlkvmError("ambiguous press failure")
+            return {"ok": True}
+
+        c.post_ok = fake_post_ok  # type: ignore[method-assign]
+        with self.assertRaises(kvmd.GlkvmError):
+            await c.key_tap("Enter", hold_s=0.0)
+        self.assertEqual(events, [("Enter", 1), ("Enter", 0)])
 
 
 class ServerStreamliningTests(unittest.IsolatedAsyncioTestCase):
@@ -209,6 +331,54 @@ class ServerStreamliningTests(unittest.IsolatedAsyncioTestCase):
             up_total = sum(n for n, d in scroll_calls if d == "up")
             down_total = sum(n for n, d in scroll_calls if d == "down")
             self.assertEqual(up_total, down_total)
+
+    async def test_drag_releases_mouse_button_when_move_fails(self):
+        button_events: list[tuple[str, bool]] = []
+        move_calls = 0
+
+        async def fake_move(x: float, y: float):
+            nonlocal move_calls
+            move_calls += 1
+            if move_calls >= 3:
+                raise kvmd.GlkvmError("network blip mid-drag")
+            return (0, 0)
+
+        async def fake_btn(button: str, state: bool):
+            button_events.append((button, state))
+
+        with (
+            patch.object(server.client, "mouse_move", new=fake_move),
+            patch.object(server.client, "mouse_button", new=fake_btn),
+        ):
+            with self.assertRaises(kvmd.GlkvmError):
+                await server.drag(10, 10, 100, 100, steps=4, settle_ms=0)
+        self.assertEqual(button_events, [("left", True), ("left", False)])
+
+    async def test_post_action_observation_failure_preserves_action_ok(self):
+        with (
+            patch.object(server.client, "mouse_click", new=AsyncMock()),
+            patch.object(server.client, "snapshot", new=AsyncMock(side_effect=kvmd.GlkvmError("timeout"))),
+            patch.object(server.client, "video_state", new=AsyncMock(return_value={"signal": True})),
+        ):
+            res = await server.click_at(x=100, y=200, inspect_after="lines", settle_ms=0)
+            self.assertTrue(res["ok"])
+            self.assertIn("post_action_error", res)
+
+    async def test_type_text_echo_suppression_and_enter_failure_reporting(self):
+        with (
+            patch.object(server.client, "type_text", new=AsyncMock()),
+            patch.object(server.client, "key_tap", new=AsyncMock(side_effect=kvmd.GlkvmError("enter failed"))),
+        ):
+            res_no_echo = await server.type_text("s3cr3t", echo_text=False)
+            self.assertTrue(res_no_echo["ok"])
+            self.assertNotIn("typed", res_no_echo)
+            self.assertEqual(res_no_echo["chars"], 6)
+
+            res_enter_fail = await server.type_text("hello", press_enter=True)
+            self.assertFalse(res_enter_fail["ok"])
+            self.assertTrue(res_enter_fail["typed_completed"])
+            self.assertFalse(res_enter_fail["press_enter"])
+            self.assertIn("Enter failed", res_enter_fail["error"])
 
 
 if __name__ == "__main__":

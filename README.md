@@ -19,7 +19,8 @@ Built and verified against a GL.iNet RM10 running kvmd 4.82 (GL fork). Other GLK
 | `GLKVM_PASSWORD` | unset | Web UI password, required |
 | `GLKVM_BASE` | `https://<GLKVM_HOST>` | Full base URL override |
 | `GLKVM_ALLOW_MSD` | unset | Set to `1`/`true`/`yes` to enable the `msd_*` tools |
-| `GLKVM_KEYBOARD_LAYOUT` | `uk` | Target OS keyboard layout for `type_text` (`uk` or `us`) |
+| `GLKVM_KEYBOARD_LAYOUT` | `uk` | Target OS keyboard layout for client-side `type_text` (`uk` or `us`) |
+| `GLKVM_KEYMAP` | unset | Optional native kvmd keymap name (validated via `/api/hid/keymaps` and passed to `/api/hid/print` with `slow=1`) |
 
 Setup and registration in Claude Code (`.mcp.json`):
 
@@ -49,7 +50,7 @@ Screen:
 Input (coordinates are target-screen pixels; `click_at`, `click_text`, `scroll`, `key`, `key_combo`, and `type_text` accept `inspect_after="diff"|"lines"|"text"` and `return_screenshot=True` for single-round-trip action + observation):
 
 - `click_at`, `click_text`, `move_mouse`, `mouse_relative`, `drag`, `scroll`
-- `key`, `key_combo`, `type_text` - keys are KeyboardEvent.code names, so `MetaLeft` opens the target's Start menu; `type_text` types printable ASCII as real keystrokes using the target's own OS layout (`GLKVM_KEYBOARD_LAYOUT`, default `uk`, with `ShiftLeft` coalesced across shifted runs and optional `press_enter=True`), falling back to the kvmd keysym printer (US layout) for accented chars and other Unicode
+- `key`, `key_combo`, `type_text` - keys are KeyboardEvent.code names, so `MetaLeft` opens the target's Start menu; `key`, `key_combo`, and `drag` use cancellation-shielded cleanup so interrupted inputs release held keys/buttons; `type_text` supports either a native kvmd keymap (`GLKVM_KEYMAP` or `keymap=...`, validated against `/api/hid/keymaps` with CapsLock-off preflight and `slow=1` pacing) or client-side layout tables (`GLKVM_KEYBOARD_LAYOUT`, default `uk`, with `ShiftLeft` coalesced across shifted runs and paced `/api/hid/print` fallback for unmapped Unicode), plus optional `press_enter=True` and `echo_text=False`
 
 State and safety:
 

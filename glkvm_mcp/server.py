@@ -16,12 +16,14 @@ import os
 import time
 from typing import Any, Literal
 
+import anyio
+import anyio.lowlevel
 import httpx
 from fastmcp import FastMCP
 from fastmcp.tools.base import ToolResult
 from fastmcp.utilities.types import Image
 
-from .kvmd import GlkvmClient, GlkvmError, LAYOUT
+from .kvmd import GlkvmClient, GlkvmError, KEYMAP, LAYOUT, _KEY_RELEASE_TIMEOUT_S
 from .vision import (
     Engine,
     anchor_point,
@@ -187,45 +189,51 @@ async def _with_post_action(
     wait_s = max(0, min(5000, settle_ms)) / 1000.0
     if wait_s > 0:
         await asyncio.sleep(wait_s)
-    img, info = await _snap()
-    if want_inspect:
-        tree, reg_key = _run_or_get_tree(
-            img, info["frame_sha"], region=region, force_refresh=True
+    try:
+        img, info = await _snap()
+        if want_inspect:
+            tree, reg_key = _run_or_get_tree(
+                img, info["frame_sha"], region=region, force_refresh=True
+            )
+            curr_lines = extract_lines(tree)
+            prev_lines = _last_lines_snapshot.get(reg_key)
+            _last_lines_snapshot[reg_key] = curr_lines
+            if inspect_after == "diff":
+                payload["inspection"] = {
+                    "frame": tree["frame"],
+                    **diff_lines(prev_lines, curr_lines),
+                }
+            elif inspect_after == "text":
+                payload["inspection"] = {
+                    "frame": tree["frame"],
+                    "lines": extract_text_rows(tree),
+                }
+            else:
+                payload["inspection"] = {
+                    "frame": tree["frame"],
+                    "lines": curr_lines,
+                }
+        if not return_screenshot:
+            return payload
+        reg = _norm_region(region, img.width, img.height)
+        view = img.crop((reg[0], reg[1], reg[0] + reg[2], reg[1] + reg[3])) if reg else img
+        data, scale, iw, ih = _scale_img(view, max_width, quality)
+        payload["screenshot"] = {
+            **info,
+            "image_width": iw,
+            "image_height": ih,
+            "scale": scale,
+            **({"region": list(reg)} if reg else {}),
+        }
+        return ToolResult(
+            content=[Image(data=data, format="jpeg"), json.dumps(payload)],
+            structured_content=payload,
         )
-        curr_lines = extract_lines(tree)
-        prev_lines = _last_lines_snapshot.get(reg_key)
-        _last_lines_snapshot[reg_key] = curr_lines
-        if inspect_after == "diff":
-            payload["inspection"] = {
-                "frame": tree["frame"],
-                **diff_lines(prev_lines, curr_lines),
-            }
-        elif inspect_after == "text":
-            payload["inspection"] = {
-                "frame": tree["frame"],
-                "lines": extract_text_rows(tree),
-            }
-        else:
-            payload["inspection"] = {
-                "frame": tree["frame"],
-                "lines": curr_lines,
-            }
-    if not return_screenshot:
+    except Exception as exc:
+        # The HID action itself already completed; preserve ok=True so the
+        # caller does not blindly replay input when only observation failed.
+        payload["post_action_error"] = str(exc)
         return payload
-    reg = _norm_region(region, img.width, img.height)
-    view = img.crop((reg[0], reg[1], reg[0] + reg[2], reg[1] + reg[3])) if reg else img
-    data, scale, iw, ih = _scale_img(view, max_width, quality)
-    payload["screenshot"] = {
-        **info,
-        "image_width": iw,
-        "image_height": ih,
-        "scale": scale,
-        **({"region": list(reg)} if reg else {}),
-    }
-    return ToolResult(
-        content=[Image(data=data, format="jpeg"), json.dumps(payload)],
-        structured_content=payload,
-    )
 
 
 # ---------------------------------------------------------------- screenshot
@@ -500,16 +508,45 @@ async def drag(
         await client.interference_check()
     await client.mouse_move(x1, y1)
     await asyncio.sleep(settle_ms / 1000)
-    await client.mouse_button(button, True)
+    primary_error: BaseException | None = None
     try:
+        await client.mouse_button(button, True)
         for i in range(1, steps + 1):
             xi = x1 + (x2 - x1) * i / steps
             yi = y1 + (y2 - y1) * i / steps
             await client.mouse_move(xi, yi)
             await asyncio.sleep(0.016)
         await asyncio.sleep(settle_ms / 1000)
-    finally:
-        await client.mouse_button(button, False)
+    except BaseException as exc:
+        primary_error = exc
+
+    cleanup_error: BaseException | None = None
+    cleanup_signal: BaseException | None = None
+    cleanup_timed_out = False
+    with anyio.move_on_after(_KEY_RELEASE_TIMEOUT_S, shield=True) as cleanup:
+        try:
+            await client.mouse_button(button, False)
+        except BaseException as exc:
+            if cleanup.cancel_called:
+                cleanup_timed_out = True
+            elif isinstance(exc, Exception):
+                cleanup_error = exc
+            else:
+                cleanup_signal = exc
+
+    if primary_error is not None:
+        raise primary_error
+    if cleanup_signal is not None:
+        raise cleanup_signal
+    await anyio.lowlevel.checkpoint_if_cancelled()
+    if cleanup_timed_out:
+        raise GlkvmError(
+            f"mouse {button} release timed out after drag; inspect target mouse state"
+        )
+    if cleanup_error is not None:
+        raise GlkvmError(
+            f"mouse {button} release failed after drag: {cleanup_error}"
+        ) from cleanup_error
     return {"ok": True, "drag": [[x1, y1], [x2, y2]], "button": button}
 
 
@@ -687,23 +724,44 @@ async def type_text(
     text: str,
     delay_ms: int = 4,
     press_enter: bool = False,
+    echo_text: bool = True,
+    keymap: str | None = None,
     inspect_after: Literal["none", "lines", "diff", "text"] = "none",
     return_screenshot: bool = False,
     settle_ms: int = 250,
     region: list[int] | None = None,
 ) -> Any:
-    """Type text on the target as real keystrokes via the target's own OS keyboard
-    layout (GLKVM_KEYBOARD_LAYOUT selects the layout table, default 'uk', with Shift
-    coalesced across runs). Set press_enter=True to tap Enter after typing, and
-    inspect_after='diff'|'lines'|'text' or return_screenshot=True to observe the result
-    in the same round-trip."""
+    """Type text on the target.
+
+    Uses a native kvmd keymap when `keymap` (or env `GLKVM_KEYMAP`) is set,
+    otherwise types mapped characters via send_key using `GLKVM_KEYBOARD_LAYOUT`
+    (default 'uk', with Shift coalesced across runs) and paced /api/hid/print
+    for unmapped characters. Set `echo_text=False` to omit the typed text from
+    the tool response, `press_enter=True` to tap Enter after typing, and
+    `inspect_after='diff'|'lines'|'text'` or `return_screenshot=True` to observe
+    the result in the same round-trip."""
     await _capture_pre_baseline(inspect_after, region)
-    await client.type_text(text, max(0, delay_ms) / 1000)
+    await client.type_text(text, max(0, delay_ms) / 1000, keymap=keymap)
+    active_keymap = (keymap if keymap is not None else KEYMAP).strip() or None
+    res: dict[str, Any] = {"ok": True, "chars": len(text)}
+    if echo_text:
+        res["typed"] = text
+    if active_keymap is not None:
+        res["keymap"] = active_keymap
+    else:
+        res["layout"] = LAYOUT
     if press_enter:
-        await client.key_tap("Enter")
-    res: dict[str, Any] = {"ok": True, "typed": text, "chars": len(text), "layout": LAYOUT}
-    if press_enter:
-        res["press_enter"] = True
+        try:
+            await client.key_tap("Enter")
+            res["press_enter"] = True
+        except Exception as exc:
+            # Typing already completed; report that clearly so callers do not
+            # re-type the whole text when only the trailing Enter failed.
+            res["ok"] = False
+            res["typed_completed"] = True
+            res["press_enter"] = False
+            res["error"] = f"text was typed, but Enter failed: {exc}"
+            return res
     return await _with_post_action(
         res,
         inspect_after=inspect_after,
